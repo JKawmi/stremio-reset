@@ -49,3 +49,7 @@ python3 -m unittest
 ```
 
 The tests run offline and never contact Stremio.
+
+## License
+
+[MIT](LICENSE)
