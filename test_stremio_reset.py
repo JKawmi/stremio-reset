@@ -1,5 +1,5 @@
 """Offline tests: every Stremio request is faked, so no account is touched."""
-import base64, builtins, copy, tempfile, unittest, zlib
+import base64, builtins, copy, json, os, tempfile, unittest, zlib
 from unittest import mock
 import stremio_reset as r
 
@@ -89,6 +89,39 @@ class ResetTests(unittest.TestCase):
         self.assertTrue(all(v['state'] == self.orig[k]['state'] for k, v in self.db.items()))
         self.run_cmd('restore-library', 'restore')
         self.assertTrue(self.same())
+
+    def test_fix_and_restore_episodes(self):
+        videos = [{'id': f's:{s}:{n}', 'season': s, 'episode': n} for s, count in ((1, 10), (0, 3)) for n in range(1, count + 1)]
+        first = lambda n: r.encode(set(sorted(map(r.number, videos))[:n]), videos)
+        self.assertEqual(first(5).rsplit(':', 1)[0], 's:1:2:5')
+        ids = ('shifted', 'right', 'renumbered', 'offline', 'empty')
+        marks = {'shifted': first(5), 'right': first(8), 'renumbered': first(5), 'offline': first(5), 'empty': None}
+        self.db = {i: {'_id': i, 'name': i, 'type': 'series', 'removed': False, 'temp': False, '_mtime': 'x',
+                       'state': {'timesWatched': 1, 'timeOffset': 7, 'watched': marks[i]}} for i in ids}
+        self.orig = copy.deepcopy(self.db)
+        eps = lambda *n: [{'number': 1, 'episodes': [{'number': k} for k in n]}]
+        path = os.path.join(r.DIR, 'simkl.json')
+        with open(path, 'w') as f:
+            json.dump({'shows': [{'show': {'title': i, 'ids': {'imdb': i}}, 'seasons': eps(*((1, 11) if i == 'renumbered' else range(1, 6)))}
+                                 for i in ids + ('missing',)]}, f)
+        with mock.patch.object(r, 'show_info', lambda i: None if i == 'offline' else {'videos': videos}):
+            with mock.patch.object(builtins, 'input', lambda _: 'no'), self.assertRaises(SystemExit):
+                r.main('fix-episodes', path)
+            self.assertEqual((self.db, self.puts), (self.orig, 0))
+            with mock.patch.object(builtins, 'input', lambda _: 'fix'):
+                r.main('fix-episodes', path)
+        for i in ids:
+            old, new = self.orig[i], self.db[i]
+            if i in ('shifted', 'empty'):
+                self.assertEqual(r.decode(new['state']['watched'], videos), {(1, n) for n in range(1, 6)})
+                self.assertEqual({**new['state'], 'watched': 0}, {**old['state'], 'watched': 0})
+            else:
+                self.assertEqual(new, old)
+        self.run_cmd('restore-episodes', 'restore')
+        self.assertTrue(self.same())
+        os.utime(path, (0, 0))
+        with self.assertRaises(SystemExit):
+            r.main('fix-episodes', path)
 
 
 if __name__ == '__main__':

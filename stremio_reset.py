@@ -6,12 +6,15 @@
   empty-library    back up, ask for confirmation, remove every title from the library, verify
   tidy-library     back up, ask for confirmation, remove finished titles but keep their watched marks, verify
   restore-library  put the titles from the newest library backup back
+  fix-episodes [FILE]  back up, ask for confirmation, copy watched episodes from a fresh Simkl export, verify
+  restore-episodes     undo the newest fix-episodes
 The Stremio key is typed in hidden, sent only to api.strem.io, and never saved.
-tidy-library also looks up episode lists by show ID at v3-cinemeta.strem.io, without the key."""
-import sys,os,json,glob,getpass,zlib,base64,urllib.request,urllib.error
+tidy-library and fix-episodes also look up episode lists by show ID at v3-cinemeta.strem.io, without the key."""
+import sys,os,json,glob,time,getpass,zlib,base64,urllib.request,urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 DIR=os.path.expanduser('~/.config/stremio-reset/backups')
+SIMKL=os.path.expanduser('~/.config/trakt-to-simkl/snapshot.json')
 CLEAR={'lastWatched':None,'timeWatched':0,'timeOffset':0,'overallTimeWatched':0,'timesWatched':0,'flaggedWatched':0,'video_id':None,'watched':None}
 def call(name,body):
     q=urllib.request.Request('https://api.strem.io/api/'+name,json.dumps(body).encode(),{'Content-Type':'application/json','User-Agent':'stremio-reset/1.0'})
@@ -38,17 +41,26 @@ def show_info(i):
             q=urllib.request.Request(f'https://v3-cinemeta.strem.io/meta/series/{i}.json',headers={'User-Agent':'stremio-reset/1.0'})
             with urllib.request.urlopen(q,timeout=15) as r: return json.load(r).get('meta')
         except (OSError,ValueError): pass
-def episodes(field,videos):
-    """(watched, released) episode counts without specials, or None if the watched field can't be matched to the episode list."""
+def number(e): return (e.get('season') or 0,e.get('episode') or e.get('number') or 0)
+def decode(field,videos):
+    """Set of watched (season, episode), or None if the watched field can't be matched to the episode list."""
     try:
         # Stremio stores "last watched video id:its position:zlib bitfield" over all videos, specials first.
-        v=sorted(videos,key=lambda e:(e.get('season') or 0,e.get('episode') or e.get('number') or 0))
-        anchor,pos,bits=field.rsplit(':',2);raw=zlib.decompress(base64.b64decode(bits))
+        v=sorted(videos,key=number);anchor,pos,bits=field.rsplit(':',2);raw=zlib.decompress(base64.b64decode(bits))
         shift=[e['id'] for e in v].index(anchor)-(int(pos)-1)
     except (ValueError,KeyError,AttributeError,TypeError,zlib.error): return None
     bit=lambda k:0<=k<len(raw)*8 and raw[k>>3]>>(k&7)&1
-    out=[k for k,e in enumerate(v) if e.get('season') and (e.get('released') or e.get('firstAired') or '9')<now()]
-    return sum(bit(k-shift) for k in out),len(out)
+    return {number(e) for k,e in enumerate(v) if bit(k-shift)}
+def encode(seen,videos):
+    v=sorted(videos,key=number);raw=bytearray((len(v)+7)//8);on=[k for k,e in enumerate(v) if number(e) in seen]
+    for k in on: raw[k>>3]|=1<<(k&7)
+    return f"{v[on[-1]]['id']}:{on[-1]+1}:{base64.b64encode(zlib.compress(bytes(raw))).decode()}"
+def episodes(field,videos):
+    """(watched, released) episode counts without specials, or None if unreadable."""
+    seen=decode(field,videos)
+    if seen is None: return None
+    out={number(e) for e in videos if e.get('season') and (e.get('released') or e.get('firstAired') or '9')<now()}
+    return len(out&seen),len(out)
 def why_keep(i,info):
     """Reason to leave a watched title in the library, or None if it is finished. Anything unclear is kept."""
     s=i.get('state',{})
@@ -79,6 +91,48 @@ def tidy(key,items):
     ok=all(i['_id'] in after and bool(after[i['_id']].get('removed'))==(i['_id'] in gone or bool(i.get('removed'))) for i in items)
     print('Titles left in library:',sum(not i.get('removed') for i in after.values()),'- as expected' if ok else '- NOT as expected, use restore-library to undo')
     print('Watched marks unchanged:',all(after.get(i['_id'],{}).get('state')==i.get('state') for i in todo))
+def simkl_shows(path):
+    """{imdb id: (title, watched (season, episode) set)} from a Simkl /sync/all-items JSON file."""
+    if not os.path.exists(path): sys.exit(f'No Simkl file at {path}. See the README.')
+    if time.time()-os.path.getmtime(path)>3600: sys.exit(f'{path} is over an hour old. Refresh it first, see the README.')
+    d=json.load(open(path));out={}
+    for x in (d.get('shows') or [])+(d.get('anime') or []):
+        eps={(q['number'],e['number']) for q in x.get('seasons') or [] for e in q.get('episodes') or []}
+        if x['show']['ids'].get('imdb') and eps: out[x['show']['ids']['imdb']]=(x['show']['title'],eps)
+    return out
+def names(eps):
+    eps=sorted(eps);return ' '.join('S%02dE%02d'%e for e in eps[:4])+(f' and {len(eps)-4} more' if len(eps)>4 else '')
+def fix(key,items,path):
+    want=simkl_shows(path);cur={i['_id']:i for i in items};todo=[];skip=[]
+    print(f'Checking episodes of {len(want)} shows...')
+    with ThreadPoolExecutor(8) as p: info=dict(zip(want,p.map(show_info,want)))
+    regular=lambda eps:{e for e in eps if e[0]}
+    for i,(title,eps) in sorted(want.items(),key=lambda x:x[1][0]):
+        videos=(info[i] or {}).get('videos') or [];field=cur.get(i,{}).get('state',{}).get('watched');known={number(e) for e in videos}
+        have=decode(field,videos) if field else set()
+        if i not in cur: skip.append((title,'not in Stremio'))
+        elif not videos: skip.append((title,'no episode list found'))
+        elif have is None: skip.append((title,'could not read its Stremio marks'))
+        elif len(known)<len(videos) or regular(eps)-known: skip.append((title,'Simkl and Stremio number its episodes differently'))
+        elif regular(have)!=regular(eps): todo.append((title,cur[i],eps&known,regular(eps)-have,regular(have)-eps,len(have-eps-regular(have)),videos))
+    for t,why in skip: print('   skipped:',t,'-',why)
+    for t,_,eps,add,drop,sp,_ in todo:
+        print(f"   {t}: {len(regular(eps))-len(add)+len(drop)} -> {len(regular(eps))} episodes"+(f', mark {names(add)}' if add else '')+(f', UNMARK {names(drop)}' if drop else '')+(f', clear {sp} specials' if sp else ''))
+    print(f'{len(todo)} shows to fix, {len(skip)} skipped, {len(want)-len(todo)-len(skip)} already right')
+    if not todo: return
+    print('Backup saved:',backup([x[1] for x in todo],'episodes'))
+    if input(f'Type fix to correct {len(todo)} shows: ').strip()!='fix': sys.exit('Cancelled, nothing changed.')
+    put(key,[{**i,'_mtime':now(),'state':{**i['state'],'watched':encode(eps,v)}} for _,i,eps,_,_,_,v in todo])
+    after={i['_id']:i for i in fetch(key)}
+    bad=[t for t,i,eps,_,_,_,v in todo if decode(after.get(i['_id'],{}).get('state',{}).get('watched'),v)!=eps]
+    print('Shows not matching Simkl:',bad or 'none')
+def unfix(key,items):
+    f=sorted(glob.glob(DIR+'/episodes-*.json'))
+    if not f: sys.exit('No episodes backup found.')
+    cur={i['_id']:i for i in items};old=[i for i in json.load(open(f[-1])) if i['_id'] in cur]
+    print('Backup:',f[-1])
+    if input(f'Type restore to put old episode marks back on {len(old)} shows: ').strip()!='restore': sys.exit('Cancelled.')
+    put(key,[{**cur[i['_id']],'_mtime':now(),'state':{**cur[i['_id']]['state'],'watched':i['state'].get('watched')}} for i in old]);print('Restored.')
 def library(cmd,key,items):
     inlib=lambda l:{i['_id'] for i in l if not i.get('removed')}
     if cmd=='empty-library':
@@ -97,13 +151,16 @@ def library(cmd,key,items):
     if input(f'Type restore to put {len(old)} titles back: ').strip()!='restore': sys.exit('Cancelled.')
     put(key,[{**cur.get(i['_id'],i),'removed':i.get('removed',False),'temp':i.get('temp',False),'_mtime':now()} for i in old])
     print('Titles in library:',len(inlib(fetch(key))))
-def main(cmd):
-    if cmd not in('check','reset','restore','empty-library','tidy-library','restore-library'): sys.exit(__doc__)
+def main(cmd,path=SIMKL):
+    if cmd not in('check','reset','restore','empty-library','tidy-library','restore-library','fix-episodes','restore-episodes'): sys.exit(__doc__)
+    if cmd=='fix-episodes': simkl_shows(path)
     key=getpass.getpass('Paste your Stremio key (hidden): ').strip().strip('"\'')
     if not key: sys.exit('No key entered.')
     items=fetch(key);todo=[i for i in items if dirty(i)]
     print(f"{len(items)} titles stored, {sum(map(watched,items))} with watched marks, {len(todo)} with any history or progress")
     if cmd=='tidy-library': return tidy(key,items)
+    if cmd=='fix-episodes': return fix(key,items,path)
+    if cmd=='restore-episodes': return unfix(key,items)
     if cmd in('empty-library','restore-library'): return library(cmd,key,items)
     if cmd=='check':
         for i in sorted((i for i in items if watched(i)),key=lambda i:i.get('name','')): print('  ',i.get('name'),f"({i.get('type')})",'- not in library list' if i.get('removed') else '')
@@ -122,4 +179,4 @@ def main(cmd):
     put(key,[cleared(i) for i in todo]);after=fetch(key);left=[i.get('name') for i in after if dirty(i)]
     lib=lambda l:{i['_id'] for i in l if not i.get('removed')}
     print('Still has history:',left if left else 'none');print('Library titles unchanged:',lib(items)==lib(after),len(lib(after)))
-if __name__=='__main__': main(sys.argv[1] if len(sys.argv)>1 else '')
+if __name__=='__main__': main(*(sys.argv[1:3] or ['']))
