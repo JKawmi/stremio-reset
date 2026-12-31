@@ -1,5 +1,5 @@
 """Offline tests: every Stremio request is faked, so no account is touched."""
-import builtins, copy, tempfile, unittest
+import base64, builtins, copy, tempfile, unittest, zlib
 from unittest import mock
 import stremio_reset as r
 
@@ -61,6 +61,31 @@ class ResetTests(unittest.TestCase):
     def test_empty_and_restore_library(self):
         self.run_cmd('empty-library', 'empty')
         self.assertTrue(all(v['removed'] for v in self.db.values()))
+        self.assertTrue(all(v['state'] == self.orig[k]['state'] for k, v in self.db.items()))
+        self.run_cmd('restore-library', 'restore')
+        self.assertTrue(self.same())
+
+    def test_tidy_library(self):
+        # One special first, then three released episodes and one unreleased.
+        videos = [{'id': f's:1:{n}', 'season': 1, 'episode': n, 'released': '2020' if n < 4 else '2999'} for n in range(1, 5)]
+        videos.append({'id': 's:0:1', 'season': 0, 'episode': 1, 'released': '2020'})
+        marks = lambda bits, last=3: f's:1:{last}:{last + 1}:' + base64.b64encode(zlib.compress(bytes([bits]))).decode()
+        shows = {'done': ('Ended', marks(0b1110)), 'running': ('Continuing', marks(0b1110)), 'partial': ('Ended', marks(0b1011)),
+                 'odd': ('Ended', 'x:1:9:4:zz'), 'nomark': ('Ended', None), 'offline': (None, marks(0b1110)), 'unseen': ('Ended', None)}
+        base = {'removed': False, 'temp': False, '_mtime': 'x'}
+        state = lambda n, w=None, t=0: {'timesWatched': n, 'watched': w, 'timeOffset': t}
+        self.db = {k: {**base, '_id': k, 'name': k, 'type': 'series', 'state': state(k != 'unseen', w)} for k, (_, w) in shows.items()}
+        for k, s, removed in (('seen', state(1), False), ('later', state(0), False), ('halfway', state(1, t=5), False), ('gone', state(1), True)):
+            self.db[k] = {**base, '_id': k, 'name': k, 'type': 'movie', 'state': s, 'removed': removed}
+        self.db['tv'] = {**base, '_id': 'tv', 'name': 'tv', 'type': 'tv', 'state': state(1)}
+        self.orig = copy.deepcopy(self.db)
+        info = lambda i: {'status': shows[i][0], 'videos': videos} if shows[i][0] else None
+        with mock.patch.object(r, 'show_info', info):
+            with self.assertRaises(SystemExit):
+                self.run_cmd('tidy-library', 'no')
+            self.assertEqual((self.db, self.puts), (self.orig, 0))
+            self.run_cmd('tidy-library', 'tidy')
+        self.assertEqual({k for k, v in self.db.items() if v['removed']}, {'done', 'seen', 'gone'})
         self.assertTrue(all(v['state'] == self.orig[k]['state'] for k, v in self.db.items()))
         self.run_cmd('restore-library', 'restore')
         self.assertTrue(self.same())
