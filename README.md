@@ -1,46 +1,24 @@
 # stremio-reset
 
-Clear your Stremio watch history, or empty or tidy your library, in one go. Stremio has no obvious bulk option for these.
+Clean up your Stremio library, or clear your watch history, in one go. Stremio has no obvious bulk option for these.
 
 One Python file, no dependencies. Your addons and account are not touched.
 
-> Unofficial and not affiliated with Stremio. It uses the same API as the Stremio apps, which could change.
+> Unofficial and not affiliated with Stremio or Simkl. It uses the same API as the Stremio apps, which could change.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `check` | Shows titles with watched marks. Changes nothing. |
+| `check` | Shows what `clean` would do. Changes nothing. |
+| `clean` | Corrects episode marks from Simkl, then removes finished titles from the library |
 | `reset` | Clears watched marks, progress and Continue Watching |
-| `restore` | Undoes `reset` using the newest backup |
 | `empty-library` | Removes every title from the library |
-| `tidy-library` | Removes finished titles from the library but keeps their watched marks |
-| `restore-library` | Undoes `empty-library` or `tidy-library` using the newest backup |
-| `fix-episodes` | Copies the exact watched episodes from Simkl to Stremio |
-| `restore-episodes` | Undoes `fix-episodes` using the newest backup |
+| `undo` | Undoes the newest change |
 
-`reset`, `empty-library`, `tidy-library` and `fix-episodes` save a backup and ask you to type a word before changing anything.
+Every change shows a preview, saves a backup and asks you to type a word first. Afterwards it reads your library back to check the result.
 
-### Using the library as a watch-later list
-
-`tidy-library` shows what it will remove and what stays before you confirm. It removes watched movies, and shows that have ended and whose released episodes are all watched (specials don't count).
-
-It keeps unwatched titles, anything in progress, shows that haven't ended, and any show whose episodes it couldn't check.
-
-### Fixing wrong episode marks
-
-Some sync tools send only a count of watched episodes. Stremio lists specials first, so the marks can land on specials instead of the episodes you watched.
-
-`fix-episodes` corrects shows whose regular episodes differ from Simkl. Simkl wins: it can also unmark episodes, and the preview shows which. Shows that Simkl and Stremio number differently are skipped.
-
-It reads a Simkl library file less than an hour old. [trakt-to-simkl](https://github.com/JKawmi/trakt-to-simkl) saves one when you run its `changes` command:
-
-```sh
-python3 trakt_to_simkl.py changes
-python3 stremio_reset.py fix-episodes
-```
-
-You can also pass the path of a JSON file from Simkl's `/sync/all-items` API that includes episodes.
+To undo an older change, pass its backup file: `undo ~/.config/stremio-reset/backups/FILE.json`.
 
 ## Usage
 
@@ -55,17 +33,27 @@ You can also pass the path of a JSON file from Simkl's `/sync/all-items` API tha
 
    ```sh
    python3 stremio_reset.py check
-   python3 stremio_reset.py reset
+   python3 stremio_reset.py clean
    ```
 
 4. Restart Stremio. If old data still shows, sign out and back in.
 
+## What `clean` does
+
+**Removes finished titles,** so the library works as a watch-later list. Finished means watched movies, and ended shows with every released episode watched (specials don't count). They stay marked as watched. Unwatched titles, anything in progress, shows that haven't ended and shows it couldn't check all stay.
+
+**Corrects episode marks (optional, needs Simkl).** Some sync tools send only a count of watched episodes. Stremio lists specials first, so the marks can land on specials instead of the episodes you watched. `clean` copies the exact episodes from Simkl:
+
+- Log in once with [trakt-to-simkl](https://github.com/JKawmi/trakt-to-simkl): `python3 trakt_to_simkl.py login`. Without that login, this step is skipped.
+- Simkl wins, so episodes can also be unmarked. The preview shows which.
+- Shows that Simkl and Stremio number differently are skipped.
+
 ## Your key and data
 
 - **The key works like a password. Never share it or put it in an issue.** It is typed in hidden, sent only to `api.strem.io`, and never saved.
-- `tidy-library` and `fix-episodes` look up episode lists by show ID from Stremio's public catalog, `v3-cinemeta.strem.io`. Your key is not sent there.
+- `check` and `clean` look up episode lists by show ID in Stremio's public catalog, `v3-cinemeta.strem.io`. If you logged in with trakt-to-simkl, they also read your shows from `api.simkl.com` with that login. They never change Simkl.
 - Backups are stored in `~/.config/stremio-reset/backups`, readable only by you. They contain your watch history.
-- Sync addons can copy old data back into Stremio, so turn off library syncs first.
+- Sync addons can copy old data back into Stremio, so turn off full library syncs first.
 
 ## Tests
 
@@ -73,7 +61,7 @@ You can also pass the path of a JSON file from Simkl's `/sync/all-items` API tha
 python3 -m unittest
 ```
 
-The tests run offline and never contact Stremio.
+The tests run offline and never contact Stremio or Simkl.
 
 ## License
 
